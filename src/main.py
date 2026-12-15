@@ -1,5 +1,8 @@
 import os
+import queue
+import subprocess
 import sys
+import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -9,6 +12,7 @@ if PROJECT_ROOT not in sys.path:
 
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
+from src import bash_bridge
 from src.allocator import ResourceAllocator
 from src.detector import DeadlockDetector
 from src.recovery import DeadlockRecovery
@@ -26,6 +30,11 @@ class DeadlockSimulatorApp:
         self.detector = DeadlockDetector()
         self.recovery = DeadlockRecovery(self.detector)
         self.visualizer = RAGVisualizer(figsize=(6.2, 4.8), dpi=100)
+
+        self.bash_proc: "subprocess.Popen | None" = None
+        self.bash_lines: "queue.Queue[str | None]" = queue.Queue()
+        self.bash_run = 0  # bumps on every start/stop, so stale output is ignored
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.style = ttk.Style()
         if "clam" in self.style.theme_names():
@@ -204,6 +213,27 @@ class DeadlockSimulatorApp:
             text="Free Resource",
             command=self.on_recover_preempt,
         ).pack(side=tk.LEFT)
+
+        bash_box = ttk.LabelFrame(parent, text="5. Bash: Real Processes (deadlock.sh)", padding=8)
+        bash_box.pack(fill=tk.X, pady=(0, 8))
+
+        b_row1 = ttk.Frame(bash_box)
+        b_row1.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(b_row1, text="Processes:", width=9).pack(side=tk.LEFT)
+        self.var_bash_n = tk.IntVar(value=2)
+        ttk.Spinbox(
+            b_row1, from_=2, to=6, width=4, textvariable=self.var_bash_n, state="readonly"
+        ).pack(side=tk.LEFT, padx=4)
+        self.var_bash_ordered = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            b_row1, text="Ordered locks", variable=self.var_bash_ordered
+        ).pack(side=tk.LEFT, padx=4)
+
+        b_row2 = ttk.Frame(bash_box)
+        b_row2.pack(fill=tk.X)
+        self.btn_bash = ttk.Button(b_row2, text="Run Bash Demo", command=self.run_bash_demo)
+        self.btn_bash.pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(b_row2, text="Stop", command=self.stop_bash_demo).pack(side=tk.LEFT)
 
     def _build_center_graph(self, parent: ttk.Frame) -> None:
         graph_box = ttk.LabelFrame(
@@ -402,7 +432,92 @@ class DeadlockSimulatorApp:
             self._log(msg)
         self._refresh_ui()
 
+    def run_bash_demo(self) -> None:
+        if self.bash_proc is not None:
+            messagebox.showinfo("Bash Demo", "The Bash demo is already running.")
+            return
+        n = self.var_bash_n.get()
+        ordered = self.var_bash_ordered.get()
+        try:
+            self.bash_proc = bash_bridge.start(processes=n, ordered=ordered, step=1.0)
+        except Exception as exc:
+            messagebox.showerror("Bash Demo", str(exc))
+            return
+
+        self.allocator.reset()
+        self._clear_log()
+        mode = "ordered locking (prevention)" if ordered else "circular locking"
+        self._log(f"=== Running deadlock.sh: {n} real Bash processes, {mode} ===")
+        self._log(f"$ {' '.join(bash_bridge.build_command('bash', n, ordered, 1.0))}")
+        self._refresh_ui()
+        self.btn_bash.state(["disabled"])
+
+        self.bash_run += 1
+        self.bash_lines = queue.Queue()
+        threading.Thread(
+            target=self._read_bash_output,
+            args=(self.bash_proc, self.bash_lines),
+            daemon=True,
+        ).start()
+        self.root.after(50, self._poll_bash_output, self.bash_run)
+
+    @staticmethod
+    def _read_bash_output(proc: subprocess.Popen, lines: "queue.Queue[str | None]") -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lines.put(line.rstrip("\n"))
+        proc.wait()
+        lines.put(None)
+
+    def _poll_bash_output(self, run: int) -> None:
+        if run != self.bash_run:
+            return
+        changed = False
+        finished = False
+        while True:
+            try:
+                line = self.bash_lines.get_nowait()
+            except queue.Empty:
+                break
+            if line is None:
+                finished = True
+                break
+            if line.startswith("EVENT "):
+                try:
+                    for msg in bash_bridge.apply_event(line, self.allocator, self.detector):
+                        self._log(msg)
+                except Exception as exc:
+                    self._log(f"(could not apply '{line}': {exc})")
+                changed = True
+            elif line.strip():
+                self._log(f"[bash] {line}")
+
+        if changed:
+            self._refresh_ui()
+        if finished:
+            if self.bash_proc is not None and self.bash_proc.returncode not in (0, None):
+                self._log(f"deadlock.sh exited with code {self.bash_proc.returncode}.")
+            self.bash_proc = None
+            self.btn_bash.state(["!disabled"])
+        elif self.bash_proc is not None:
+            self.root.after(50, self._poll_bash_output, run)
+
+    def stop_bash_demo(self) -> None:
+        # The script's worker processes exit on their own once the main script
+        # is gone, even when it is killed without a chance to clean up.
+        if self.bash_proc is not None:
+            self.bash_proc.terminate()
+            self.bash_proc = None
+            self.bash_run += 1
+            self.btn_bash.state(["!disabled"])
+            self._log("Stopped the Bash demo.")
+
+    def on_close(self) -> None:
+        self.stop_bash_demo()
+        self.root.destroy()
+
     def load_demo_scenario(self) -> None:
+        self.stop_bash_demo()
         self.allocator.reset()
         for pid in ("P1", "P2", "P3"):
             self.allocator.create_process(pid)
@@ -424,6 +539,7 @@ class DeadlockSimulatorApp:
         self._refresh_ui()
 
     def reset_simulation(self) -> None:
+        self.stop_bash_demo()
         self.allocator.reset()
         self._clear_log()
         self._log("Simulation reset. All processes and resources cleared.")
